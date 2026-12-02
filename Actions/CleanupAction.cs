@@ -83,7 +83,7 @@ class CleanupAction : IAction
                 if (movedTo is null)
                     File.Move(path, movedTo = possibleLink);
                 else
-                    File.CreateSymbolicLink(possibleLink, movedTo);
+                    Util.CreateFileLink(possibleLink, movedTo);
             }
             if (movedTo is null) File.Delete(path);
         }

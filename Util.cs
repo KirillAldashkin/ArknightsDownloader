@@ -10,7 +10,7 @@ static class Util
     {
         var parent = Path.GetDirectoryName(link);
         if (parent is not null) Directory.CreateDirectory(parent);
-        File.CreateSymbolicLink(link, target);
+        File.Copy(target, link, true);
     }
 
     public static FileStream CreateFile(string path)
@@ -101,12 +101,16 @@ static class Util
         {
             MaxConnectionsPerServer = ushort.MaxValue,
             EnableMultipleHttp2Connections = true,
-            InitialHttp2StreamWindowSize = 16777216
+            InitialHttp2StreamWindowSize = 16777216,
+            PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+            PooledConnectionIdleTimeout = TimeSpan.FromSeconds(30),
+            ConnectTimeout = TimeSpan.FromSeconds(15),
         };
         return new(handler)
         {
             DefaultRequestVersion = HttpVersion.Version20,
-            DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrLower
+            DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
+            Timeout = TimeSpan.FromMinutes(5),
         };
     }
 }
