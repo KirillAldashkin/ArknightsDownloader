@@ -2,6 +2,7 @@
 using KiDev.StreamCopy;
 using System.Collections.Frozen;
 using System.IO.Compression;
+using System.Net;
 
 namespace ArknightsDownloader.Actions;
 
@@ -111,7 +112,7 @@ class DownloadAction : IAction
             linkCount++;
             linkSize += ab.TotalSize;
         }
-        Console.WriteLine($"Created {linkCount} links, saving {Util.SizeString(linkSize)} of disk space");
+        Console.WriteLine($"Copied {linkCount} existing files, skipping {Util.SizeString(linkSize)} of downloads");
         return true;
     }
 
@@ -124,7 +125,7 @@ class DownloadAction : IAction
             using var request = new HttpRequestMessage(HttpMethod.Get, $"{_assetRootUrl}/hot_update_list.json");
             using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, CancellationToken.None);
             if (cancel.IsCancellationRequested) return false;
-            await response.CheckSuccessCode("hot_update_list.json");
+            if (!await response.CheckSuccessCode("hot_update_list.json")) return false;
 
             using var newFile = File.Create(listsPath);
             await response.Content.CopyToAsync(newFile, CancellationToken.None);
@@ -149,7 +150,7 @@ class DownloadAction : IAction
         Console.WriteLine("Fetching 'network_config'...");
         using var configResponse = await http.SendAsync(configRequest, HttpCompletionOption.ResponseHeadersRead, CancellationToken.None);
         if (cancel.IsCancellationRequested) return false;
-        await configResponse.CheckSuccessCode("network_config");
+        if (!await configResponse.CheckSuccessCode("network_config")) return false;
 
         var netStream = configResponse.Content.ReadAsStream(CancellationToken.None);
         if (!Util.TryDeserialize<NetworkConfig>(netStream, "network_config", out var netConfig)) return false;
@@ -171,7 +172,7 @@ class DownloadAction : IAction
         using var resVerRequest = new HttpRequestMessage(HttpMethod.Get, resVerLink);
         using var resVerResponse = await http.SendAsync(resVerRequest, HttpCompletionOption.ResponseHeadersRead, CancellationToken.None);
         if (cancel.IsCancellationRequested) return false;
-        await resVerResponse.CheckSuccessCode("resource version");
+        if (!await resVerResponse.CheckSuccessCode("resource version")) return false;
 
         var resVerStream = resVerResponse.Content.ReadAsStream(CancellationToken.None);
         if (!Util.TryDeserialize<ResourceVersion>(resVerStream, "resrouce version", out var resVer)) return false;
@@ -267,56 +268,95 @@ class Downloader(int threads, string rootFolder, string rootUrl, Paths paths, Fu
 
     private void Worker(int index)
     {
-        using var http = Util.MakeHttpClient();
-        while(true)
+        var http = Util.MakeHttpClient();
+        try
         {
-            // enter
-            lock (_setsLock)
+            while(true)
             {
-                if (_pending.Count == 0) break;
-                _executing[index] = _pending.Min;
-                _pending.Remove(_executing[index]!);
-                _pendingSize -= _executing[index]!.Size;
+                // enter
+                lock (_setsLock)
+                {
+                    if (_pending.Count == 0) break;
+                    _executing[index] = _pending.Min;
+                    _pending.Remove(_executing[index]!);
+                    _pendingSize -= _executing[index]!.Size;
+                }
+                if (cancel.IsCancellationRequested) break;
+                var item = _executing[index]!;
+
+                var tempPath = Path.Combine(rootFolder, paths.AssetsTemporary, item.Name);
+
+                if (!item.Progress.Done)
+                {
+                    var url = $"{rootUrl}/{Path.ChangeExtension(item.Name.Replace('/', '_').Replace("#", "__"), "dat")}";
+                    HttpRequestMessage request() => new(HttpMethod.Get, url);
+                    DownloadWithRetry(ref http, request, tempPath, item.Progress);
+                }
+                if (cancel.IsCancellationRequested) break;
+
+                if (!item.Progress.Unpacked)
+                {
+                    var resDir = Path.Combine(rootFolder, paths.AssetsFolder);
+                    using (var zip = ZipFile.OpenRead(tempPath))
+                        foreach(var entry in zip.Entries)
+                        {
+                            if (!unpackPredicate(entry.FullName)) continue;
+                            var target = Path.Combine(resDir, entry.FullName);
+                            Util.CreateFile(target).Dispose();
+                            entry.ExtractToFile(target, true);
+                            if (cancel.IsCancellationRequested) break;
+                        }
+                    File.Delete(tempPath);
+                    item.Progress.Unpacked = true;
+                }
+                if (cancel.IsCancellationRequested) break;
+
+                // exit
+                Interlocked.Increment(ref _finishedItems);
+                lock (_setsLock)
+                {
+                    _finishedSize += _executing[index]!.Size;
+                    _finished.Add(_executing[index]!);
+                    _executing[index] = null;
+                }
+                if (cancel.IsCancellationRequested) break;
             }
-            if (cancel.IsCancellationRequested) break;
-            var item = _executing[index]!;
+        }
+        finally
+        {
+            http.Dispose();
+        }
+    }
 
-            var tempPath = Path.Combine(rootFolder, paths.AssetsTemporary, item.Name);
-
-            if (!item.Progress.Done)
+    private void DownloadWithRetry(ref HttpClient http, Func<HttpRequestMessage> request, string tempPath, DownloadProgressStorage progress)
+    {
+        const int maxRetries = 6;
+        for (var attempt = 0; ; attempt++)
+        {
+            try
             {
-                var url = $"{rootUrl}/{Path.ChangeExtension(item.Name.Replace('/', '_').Replace("#", "__"), "dat")}";
-                HttpRequestMessage request() => new(HttpMethod.Get, url);
-                HttpUtils.Download(http, request, Util.WriteSeeker(tempPath), item.Progress, null, cancel);
+                HttpUtils.Download(http, request, Util.WriteSeeker(tempPath), progress, null, cancel);
+                return;
             }
-            if (cancel.IsCancellationRequested) break;
-
-            if (!item.Progress.Unpacked)
+            catch (OperationCanceledException) when (cancel.IsCancellationRequested)
             {
-                var resDir = Path.Combine(rootFolder, paths.AssetsFolder);
-                using (var zip = ZipFile.OpenRead(tempPath))
-                    foreach(var entry in zip.Entries)
-                    {
-                        if (!unpackPredicate(entry.FullName)) continue;
-                        var target = Path.Combine(resDir, entry.FullName);
-                        Util.CreateFile(target).Dispose();
-                        entry.ExtractToFile(target, true);
-                        if (cancel.IsCancellationRequested) break;
-                    }
-                File.Delete(tempPath);
-                item.Progress.Unpacked = true;
+                return;
             }
-            if (cancel.IsCancellationRequested) break;
-
-            // exit
-            Interlocked.Increment(ref _finishedItems);
-            lock (_setsLock)
+            catch (Exception ex) when (!cancel.IsCancellationRequested && attempt < maxRetries &&
+                (ex is HttpRequestException or IOException or TimeoutException or OperationCanceledException))
             {
-                _finishedSize += _executing[index]!.Size;
-                _finished.Add(_executing[index]!);
-                _executing[index] = null;
+                if (ex is HttpRequestException { StatusCode: HttpStatusCode.RequestedRangeNotSatisfiable })
+                {
+                    progress.Position = 0;
+                    if (File.Exists(tempPath)) File.Delete(tempPath);
+                }
+
+                http.Dispose();
+                http = Util.MakeHttpClient();
+
+                var delay = TimeSpan.FromSeconds(Math.Min(30, 1 << attempt));
+                if (cancel.WaitHandle.WaitOne(delay)) return;
             }
-            if (cancel.IsCancellationRequested) break;
         }
     }
 

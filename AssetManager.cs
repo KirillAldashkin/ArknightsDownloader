@@ -82,6 +82,8 @@ class AssetManager
                     })
                     .DistinctBy(ab => ab.Key);
             })
+            .AsSequential()
+            .DistinctBy(ab => ab.Key)
         );
 
     private FrozenDictionary<string, FrozenDictionary<string, FileTree>.AlternateLookup<TextSpan>> BuildFiles(Paths paths) =>
